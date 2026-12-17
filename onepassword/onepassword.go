@@ -1,341 +1,396 @@
-// Package onepassword implements a 1Password-based credential helper.
-// It stores Docker registry credentials as "login" items in 1Password via the
-// `op` CLI (routed through 1Password Connect via OP_CONNECT_HOST / OP_CONNECT_TOKEN).
-//
-// Items created/managed by this helper are tagged "docker-credential-helpers"
-// and store the registry's normalized URL as the first entry in the item's URLs.
-// Username and password are stored in standard "login" fields.
-//
-// Optional environment variables:
-//   - OP_VAULT: if set, passed to `op` to select a vault for create/edit ops.
-//
-// Runtime assumptions:
-//   - The `op` CLI is installed and available in PATH.
-//   - For Connect usage, OP_CONNECT_HOST and OP_CONNECT_TOKEN are set and valid.
+// Package onepassword implements the Docker credential helper for 1Password.
 package onepassword
 
 import (
-	"bytes"
-	"encoding/base64"
+	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
-	"os/exec"
+	"slices"
 	"strings"
-	"sync"
+	"time"
 
 	"github.com/docker/docker-credential-helpers/credentials"
-	"github.com/docker/docker-credential-helpers/registryurl"
 )
 
 const (
-	// Tag used to filter/list items created by this helper.
-	opTag = "docker-credential-helpers"
-
-	// Optional env to target a specific vault.
-	envVault = "OP_VAULT"
+	// Connect forces Connect mode for the legacy credential helper executable.
+	Connect    = "connect"
+	direct     = "direct"
+	itemTag    = "docker-credential-helpers"
+	legacyTag  = "docker-cred"
+	managedTag = "docker-credential-helpers-managed"
 )
 
-type OnePassword struct{}
+type backend interface {
+	list(context.Context) ([]item, error)
+	get(context.Context, string) (item, error)
+	create(context.Context, item) error
+	update(context.Context, item, int, int) error
+	delete(context.Context, string) error
+}
 
-// We cache a quick initialization check (similar spirit to pass.Pass).
-var (
-	initMu      sync.Mutex
-	initialized bool
-)
+// OnePassword selects the configured backend per Docker helper invocation.
+// The zero value uses OP_HELPER_BACKEND or infers it from Connect settings.
+type OnePassword struct{ Backend string }
 
-// CheckInitialized is a cheap readiness probe you can call in tests.
+var _ credentials.Helper = OnePassword{}
+
+type item struct {
+	ID       string            `json:"id,omitempty"`
+	Title    string            `json:"title,omitempty"`
+	Category string            `json:"category,omitempty"`
+	State    string            `json:"state,omitempty"`
+	Trashed  bool              `json:"trashed,omitempty"`
+	Passkeys []json.RawMessage `json:"passkeys,omitempty"`
+	Tags     []string          `json:"tags,omitempty"`
+	URLs     []website         `json:"urls,omitempty"`
+	Fields   []field           `json:"fields,omitempty"`
+	Vault    struct {
+		ID string `json:"id"`
+	} `json:"vault"`
+	Sections []json.RawMessage `json:"sections,omitempty"`
+	Files    []json.RawMessage `json:"files,omitempty"`
+	Raw      json.RawMessage   `json:"-"`
+}
+
+type website struct {
+	Href    string `json:"href"`
+	Primary bool   `json:"primary,omitempty"`
+}
+
+type field struct {
+	ID      string `json:"id"`
+	Type    string `json:"type"`
+	Purpose string `json:"purpose,omitempty"`
+	Label   string `json:"label,omitempty"`
+	Value   string `json:"value"`
+	Section *struct {
+		ID string `json:"id"`
+	} `json:"section,omitempty"`
+}
+
+// CheckInitialized reports whether the configured backend can be constructed.
 func (h OnePassword) CheckInitialized() bool {
-	return h.checkInitialized() == nil
+	_, cancel, _, err := h.open()
+	if err != nil {
+		return false
+	}
+	cancel()
+	return true
 }
 
-func (h OnePassword) checkInitialized() error {
-	initMu.Lock()
-	defer initMu.Unlock()
-	if initialized {
-		return nil
+func (h OnePassword) open() (context.Context, context.CancelFunc, backend, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	b, err := h.backend(ctx, os.Getenv)
+	if err != nil {
+		cancel()
 	}
-	// Minimal sanity check: is `op` present and responds?
-	if _, err := h.runOP("--version"); err != nil {
-		return fmt.Errorf("1Password CLI 'op' not available: %w", err)
-	}
-	initialized = true
-	return nil
+	return ctx, cancel, b, err
 }
 
-// --- credentials.Helper implementation ---
-
-// Add appends or updates credentials for a given registry.
-func (h OnePassword) Add(creds *credentials.Credentials) error {
-	if creds == nil {
-		return errors.New("missing credentials")
-	}
-	if err := h.checkInitialized(); err != nil {
-		return err
+func (h OnePassword) backend(ctx context.Context, getenv func(string) string) (backend, error) {
+	mode := getenv("OP_HELPER_BACKEND")
+	if h.Backend != "" {
+		if mode != "" && mode != h.Backend {
+			return nil, errors.New("backend selection conflicts with the legacy Connect helper")
+		}
+		mode = h.Backend
 	}
 
-	u, err := registryurl.Parse(creds.ServerURL)
-	if err != nil {
-		return err
+	host, token := getenv("OP_CONNECT_HOST"), getenv("OP_CONNECT_TOKEN")
+	if mode == "" {
+		mode = direct
+		if host != "" || token != "" {
+			if getenv("OP_SERVICE_ACCOUNT_TOKEN") != "" {
+				return nil, errors.New("set OP_HELPER_BACKEND when both Connect and service account settings are present")
+			}
+			mode = Connect
+		}
 	}
-	server := normalizedURL(u.String())
 
-	// If an item for this server already exists, update it; otherwise create it.
-	id, err := h.findItemByServer(server)
-	if err != nil {
-		return err
+	vault := strings.TrimSpace(getenv("OP_VAULT"))
+	switch mode {
+	case direct:
+		if vault == "" {
+			return nil, errors.New("set OP_VAULT to a 1Password vault ID or name")
+		}
+		return newOPBackend(ctx, vault)
+	case Connect:
+		if host == "" || token == "" {
+			return nil, errors.New("Connect requires OP_CONNECT_HOST and OP_CONNECT_TOKEN")
+		}
+		legacyVault := strings.TrimSpace(getenv("OP_CONNECT_VAULT"))
+		if vault != "" && legacyVault != "" && vault != legacyVault {
+			return nil, errors.New("OP_VAULT and OP_CONNECT_VAULT must agree when both are set")
+		}
+		if vault == "" {
+			vault = legacyVault
+		}
+		if vault == "" {
+			return nil, errors.New("set OP_VAULT to a 1Password vault ID or name")
+		}
+		return newConnectBackend(ctx, host, token, vault)
+	default:
+		return nil, errors.New("OP_HELPER_BACKEND must be direct or connect")
 	}
-	if id == "" {
-		return h.createItem(server, creds.Username, creds.Secret)
-	}
-	return h.editItem(id, server, creds.Username, creds.Secret)
 }
 
-// Delete removes credentials for the given registry.
-func (h OnePassword) Delete(serverURL string) error {
-	if err := h.checkInitialized(); err != nil {
-		return err
-	}
-	u, err := registryurl.Parse(serverURL)
-	if err != nil {
-		return err
-	}
-	server := normalizedURL(u.String())
-
-	id, err := h.findItemByServer(server)
-	if err != nil {
-		return err
-	}
-	if id == "" {
-		// Nothing to delete; keep behavior consistent with other helpers.
-		return nil
-	}
-	// Delete without archiving.
-	_, err = h.runOP("item", "delete", id, "--archive=false", "--force")
-	return err
-}
-
-// Get retrieves username and secret for the given registry.
 func (h OnePassword) Get(serverURL string) (string, string, error) {
-	if err := h.checkInitialized(); err != nil {
-		return "", "", err
-	}
-	u, err := registryurl.Parse(serverURL)
+	registry, err := parseRegistry(serverURL)
 	if err != nil {
 		return "", "", err
 	}
-	server := normalizedURL(u.String())
+	ctx, cancel, b, err := h.open()
+	if err != nil {
+		return "", "", err
+	}
+	defer cancel()
 
-	id, err := h.findItemByServer(server)
+	found, err := find(ctx, b, registry.key)
 	if err != nil {
 		return "", "", err
 	}
-	if id == "" {
+	if found == nil {
 		return "", "", credentials.NewErrCredentialsNotFound()
 	}
-
-	user, err := h.getField(id, "username")
+	username, password, err := found.credentialFields()
 	if err != nil {
 		return "", "", err
 	}
-	pass, err := h.getField(id, "password")
-	if err != nil {
-		return "", "", err
+	user, secret := found.Fields[username].Value, found.Fields[password].Value
+	if user == "" || secret == "" {
+		return "", "", errors.New("1Password registry item has an empty username or password")
 	}
-	return user, pass, nil
+	return user, secret, nil
 }
 
-// List returns serverURL->username for all items tagged for Docker.
 func (h OnePassword) List() (map[string]string, error) {
-	if err := h.checkInitialized(); err != nil {
-		return nil, err
-	}
-	entries, err := h.listTagged()
+	ctx, cancel, b, err := h.open()
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[string]string, len(entries))
-	for _, e := range entries {
-		// Resolve details to obtain URL + username
-		d, err := h.getItemJSON(e.ID)
+	defer cancel()
+
+	items, err := lookup(ctx, b, "")
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[string]string, len(items))
+	for key, entry := range items {
+		username, password, err := entry.credentialFields()
 		if err != nil {
-			continue // skip malformed items
+			return nil, err
 		}
-		server := firstURL(d)
-		if server == "" {
+		if entry.Fields[username].Value == "" || entry.Fields[password].Value == "" {
+			return nil, errors.New("1Password registry item has an empty username or password")
+		}
+		result[key] = entry.Fields[username].Value
+	}
+	return result, nil
+}
+
+func (h OnePassword) Add(creds *credentials.Credentials) error {
+	if creds == nil || creds.Username == "" || creds.Secret == "" {
+		return errors.New("a Docker username and secret are required")
+	}
+	registry, err := parseRegistry(creds.ServerURL)
+	if err != nil {
+		return err
+	}
+	ctx, cancel, b, err := h.open()
+	if err != nil {
+		return err
+	}
+	defer cancel()
+
+	found, err := find(ctx, b, registry.key)
+	if err != nil {
+		return err
+	}
+	if found == nil {
+		return b.create(ctx, item{
+			Title: "docker:" + registry.authority, Category: "LOGIN",
+			Tags: []string{itemTag, managedTag},
+			URLs: []website{{Href: registry.website, Primary: true}},
+			Fields: []field{
+				{ID: "username", Type: "STRING", Purpose: "USERNAME", Label: "username", Value: creds.Username},
+				{ID: "password", Type: "CONCEALED", Purpose: "PASSWORD", Label: "password", Value: creds.Secret},
+			},
+		})
+	}
+	if err := found.requireManaged(); err != nil {
+		return err
+	}
+	username, password, err := found.credentialFields()
+	if err != nil {
+		return err
+	}
+	if found.Fields[username].Value == creds.Username && found.Fields[password].Value == creds.Secret {
+		return nil
+	}
+	found.Fields[username].Value = creds.Username
+	found.Fields[password].Value = creds.Secret
+	return b.update(ctx, *found, username, password)
+}
+
+func (h OnePassword) Delete(serverURL string) error {
+	registry, err := parseRegistry(serverURL)
+	if err != nil {
+		return err
+	}
+	ctx, cancel, b, err := h.open()
+	if err != nil {
+		return err
+	}
+	defer cancel()
+
+	found, err := find(ctx, b, registry.key)
+	if err != nil || found == nil {
+		return err
+	}
+	if err := found.requireManaged(); err != nil {
+		return err
+	}
+	return b.delete(ctx, found.ID)
+}
+
+func find(ctx context.Context, b backend, key string) (*item, error) {
+	items, err := lookup(ctx, b, key)
+	if err != nil {
+		return nil, err
+	}
+	entry, ok := items[key]
+	if !ok {
+		return nil, nil
+	}
+	return &entry, nil
+}
+
+func lookup(ctx context.Context, b backend, wanted string) (map[string]item, error) {
+	entries, err := b.list(ctx)
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[string]item)
+	for _, overview := range entries {
+		if !overview.registryLogin() {
 			continue
 		}
-		server = normalizedURL(server)
-		user := fieldValue(d, "username")
-		if user == "" {
+		if wanted != "" && len(overview.URLs) != 0 && !slices.Contains(overview.registryKeys(), wanted) {
 			continue
 		}
-		out[server] = user
-	}
-	return out, nil
-}
-
-// --- Internals ---
-
-// Item list entry returned by `op item list --tags <tag> --format json`
-type opListEntry struct {
-	ID    string   `json:"id"`
-	Title string   `json:"title"`
-	Tags  []string `json:"tags"`
-}
-
-// Generic "item get" structure (we only read a few fields)
-type opItem struct {
-	ID    string       `json:"id"`
-	Title string       `json:"title"`
-	URLs  []opItemURL  `json:"urls"`
-	Fields []opItemField `json:"fields"`
-}
-type opItemURL struct {
-	Href string `json:"href"`
-}
-type opItemField struct {
-	Label string `json:"label"`
-	Value string `json:"value"`
-}
-
-func (h OnePassword) listTagged() ([]opListEntry, error) {
-	b, err := h.runOP("item", "list", "--tags", opTag, "--format", "json")
-	if err != nil {
-		return nil, err
-	}
-	var out []opListEntry
-	if err := json.Unmarshal(b, &out); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (h OnePassword) getItemJSON(id string) (*opItem, error) {
-	b, err := h.runOP("item", "get", id, "--format", "json")
-	if err != nil {
-		return nil, err
-	}
-	var it opItem
-	if err := json.Unmarshal(b, &it); err != nil {
-		return nil, err
-	}
-	return &it, nil
-}
-
-// findItemByServer returns the item ID whose first URL matches `server`.
-func (h OnePassword) findItemByServer(server string) (string, error) {
-	entries, err := h.listTagged()
-	if err != nil {
-		return "", err
-	}
-	for _, e := range entries {
-		d, err := h.getItemJSON(e.ID)
+		entry, err := b.get(ctx, overview.ID)
 		if err != nil {
+			return nil, err
+		}
+		if entry.ID != overview.ID || !entry.registryLogin() {
+			return nil, errors.New("1Password item changed during registry lookup")
+		}
+		keys := entry.registryKeys()
+		if len(keys) == 0 {
+			return nil, errors.New("a tagged 1Password Login has no valid registry URL")
+		}
+		if wanted != "" && !slices.Contains(keys, wanted) {
+			if len(overview.URLs) != 0 {
+				return nil, errors.New("1Password item URL changed during registry lookup")
+			}
 			continue
 		}
-		u := firstURL(d)
-		if normalizedURL(u) == server {
-			return e.ID, nil
+		if len(keys) != 1 {
+			return nil, errors.New("a tagged 1Password Login matches multiple registries")
 		}
+		key := keys[0]
+		if !slices.Contains(entry.Tags, itemTag) && !entry.hasLegacyTitle(key) {
+			return nil, errors.New("a legacy 1Password registry item has a title that does not match its URL")
+		}
+		if previous, ok := result[key]; ok && previous.ID != entry.ID {
+			return nil, errors.New("multiple 1Password logins match the requested registry")
+		}
+		result[key] = entry
 	}
-	return "", nil
+	return result, nil
 }
 
-func (h OnePassword) createItem(server, username, secret string) error {
-	args := []string{
-		"item", "create",
-		"--category", "login",
-		"--title", fmt.Sprintf("docker://%s", encodeServerKey(server)),
-		"--url", server,
-		"--tags", opTag,
-		fmt.Sprintf("username=%s", username),
-		fmt.Sprintf("password=%s", secret),
+func (i item) registryLogin() bool {
+	active := !i.Trashed && (i.State == "" || i.State == "ACTIVE")
+	return active && i.Category == "LOGIN" && (slices.Contains(i.Tags, itemTag) || slices.Contains(i.Tags, legacyTag))
+}
+
+// The old Connect helper identified its docker-cred items by this title.
+func (i item) hasLegacyTitle(key string) bool {
+	if key == dockerHubKey {
+		return i.Title == "docker:registry-1.docker.io"
 	}
-	if v := os.Getenv(envVault); v != "" {
-		args = append(args, "--vault", v)
+	return i.Title == "docker:"+key
+}
+
+func (i item) registryKeys() []string {
+	var keys []string
+	for _, site := range i.URLs {
+		server, err := parseRegistry(site.Href)
+		if err == nil && !slices.Contains(keys, server.key) {
+			keys = append(keys, server.key)
+		}
 	}
-	_, err := h.runOP(args...)
+	return keys
+}
+
+func (i item) credentialFields() (int, int, error) {
+	username, password := -1, -1
+	for index, f := range i.Fields {
+		switch {
+		case f.Section == nil && f.Purpose == "USERNAME":
+			if username != -1 {
+				return -1, -1, errors.New("1Password registry item has duplicate username fields")
+			}
+			username = index
+		case f.Section == nil && f.Purpose == "PASSWORD":
+			if password != -1 {
+				return -1, -1, errors.New("1Password registry item has duplicate password fields")
+			}
+			password = index
+		}
+	}
+	if username == -1 || password == -1 {
+		return -1, -1, errors.New("1Password registry item needs built-in username and password fields")
+	}
+	return username, password, nil
+}
+
+func (i item) requireManaged() error {
+	if !slices.Contains(i.Tags, itemTag) || !slices.Contains(i.Tags, managedTag) {
+		return errors.New("the 1Password registry item is read-only until it is explicitly marked docker-credential-helpers-managed")
+	}
+	for _, website := range i.URLs {
+		if _, err := parseRegistry(website.Href); err != nil {
+			return errors.New("the managed 1Password item has a non-registry website")
+		}
+	}
+	if len(i.Sections) != 0 || len(i.Files) != 0 || len(i.Passkeys) != 0 {
+		return errors.New("the managed 1Password item has additional sections, files or passkeys")
+	}
+	for _, f := range i.Fields {
+		switch {
+		case f.Section == nil && f.ID == "username" && f.Type == "STRING" && f.Purpose == "USERNAME":
+		case f.Section == nil && f.ID == "password" && f.Type == "CONCEALED" && f.Purpose == "PASSWORD":
+		case f.Section == nil && f.ID == "notesPlain" && f.Type == "STRING" && f.Purpose == "NOTES":
+		default:
+			return errors.New("the managed 1Password item has additional or unsupported fields")
+		}
+	}
+	_, _, err := i.credentialFields()
 	return err
 }
 
-func (h OnePassword) editItem(id, server, username, secret string) error {
-	args := []string{
-		"item", "edit", id,
-		"--url", server,
-		fmt.Sprintf("username=%s", username),
-		fmt.Sprintf("password=%s", secret),
+func validID(s string) bool {
+	if len(s) != 26 {
+		return false
 	}
-	if v := os.Getenv(envVault); v != "" {
-		args = append(args, "--vault", v)
-	}
-	_, err := h.runOP(args...)
-	return err
-}
-
-func (h OnePassword) getField(id, field string) (string, error) {
-	// Use op's field extraction for efficiency.
-	b, err := h.runOP("item", "get", id, "--field", field)
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(string(b)), nil
-}
-
-func (h OnePassword) runOP(args ...string) ([]byte, error) {
-	cmd := exec.Command("op", args...) // #nosec G204
-	// Pass-through environment; rely on user to set OP_CONNECT_* and auth.
-	cmd.Env = os.Environ()
-	var out, errb bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &errb
-	if err := cmd.Run(); err != nil {
-//		msg := strings.TrimSpace(errb.String())
-//		if msg == "" {
-//			msg = err.Error()
-//		}
-//		return nil, fmt.Errorf("op %s: %s", strings.Join(args, " "), msg)
-        msg := strings.TrimSpace(errb.String())
-        if msg == "" { msg = err.Error() }
-        // redact password=… in args to avoid secret leakage
-        safe := make([]string, len(args))
-        for i, a := range args {
-            if strings.HasPrefix(a, "password=") {
-                safe[i] = "password=****"
-            } else {
-                safe[i] = a
-            }
-        }
-        return nil, fmt.Errorf("op %s: %s", strings.Join(safe, " "), msg)
-	}
-	return out.Bytes(), nil
-}
-
-func firstURL(it *opItem) string {
-	if it == nil || len(it.URLs) == 0 {
-		return ""
-	}
-	return strings.TrimSpace(it.URLs[0].Href)
-}
-
-func fieldValue(it *opItem, label string) string {
-	if it == nil {
-		return ""
-	}
-	for _, f := range it.Fields {
-		if strings.EqualFold(f.Label, label) {
-			return f.Value
+	for _, c := range s {
+		if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') {
+			return false
 		}
 	}
-	return ""
-}
-
-func normalizedURL(s string) string {
-	// Store as raw string but be strict about trimming. We already parsed in Add/Get/Delete.
-	return strings.TrimSpace(s)
-}
-
-func encodeServerKey(server string) string {
-	return base64.RawURLEncoding.EncodeToString([]byte(server))
+	return true
 }

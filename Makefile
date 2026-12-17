@@ -13,7 +13,8 @@ COVERAGEDIR ?= ./bin/coverage
 # Register the new helper's package dir (if you keep a HELPERS list, append here)
 HELPERS += onepasswordconnect
 
-# Map package dir -> binary suffix (dash form)
+# Map package directories to Docker helper suffixes.
+HELPER_BIN_onepassword := 1password
 HELPER_BIN_onepasswordconnect := onepassword-connect
 # ----------------------------------------------------------------
 
@@ -66,12 +67,12 @@ build-%: # build, can be one of build-osxkeychain build-pass build-secretservice
 		-o "$(DESTDIR)/docker-credential-$$bin" ./$$pkg/cmd/
 
 # aliases for build-* targets
-.PHONY: osxkeychain secretservice pass wincred onepassword onepassword-connect
+.PHONY: osxkeychain secretservice pass wincred 1password onepassword onepassword-connect
 osxkeychain: build-osxkeychain
 secretservice: build-secretservice
 pass: build-pass
 wincred: build-wincred
-onepassword: build-onepassword
+1password onepassword: build-onepassword
 onepassword-connect: build-onepasswordconnect
 
 .PHONY: cross

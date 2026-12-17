@@ -64,6 +64,45 @@ Set the `credsStore` option in your `~/.docker/config.json` file with the suffix
 }
 ```
 
+### 1Password
+
+Run `make 1password` to build `bin/build/docker-credential-1password` from this
+fork. Put the binary on the Docker client's `PATH` and use `1password` as the
+value of `credsStore` or of a registry entry in `credHelpers`.
+
+```json
+{
+  "credHelpers": {"registry.example.com": "1password"}
+}
+```
+
+Set `OP_VAULT` to a vault ID or name in the Docker client environment. The
+direct backend passes the resolved ID to `op` as `--vault`. The Connect
+backend scopes its requests to the same ID. Use the same vault ID when
+switching modes. Select `OP_HELPER_BACKEND=direct` for the 1Password CLI (`op`)
+with desktop integration or a service account. Select
+`OP_HELPER_BACKEND=connect` for the Connect API and configure
+`OP_CONNECT_HOST` and `OP_CONNECT_TOKEN`. Remote Connect endpoints require HTTPS.
+Loopback endpoints may use HTTP. With no explicit selection, the helper uses
+Connect when its configuration is present and direct access otherwise. Set the mode explicitly
+when using both Connect and service-account credentials. The legacy
+`onepassword-connect` executable selects Connect and accepts
+`OP_CONNECT_VAULT` as an alias.
+
+Both modes read Login items with the exact `docker-credential-helpers` tag and a
+matching registry URL. Older Connect entries with the `docker-cred` tag also
+need a matching `docker:<registry>` title. Docker Hub uses
+`https://index.docker.io/v1/`. New items created by the helper carry the
+`docker-credential-helpers-managed` tag. To allow updates or deletion of an
+existing Login, first verify it is dedicated to the registry and has only the
+built-in username, password and optional notes. Then add both helper tags in
+1Password. Keep passkeys on separate items because `op` JSON edits can overwrite
+them. For pulls or builds alone, a read-only vault credential is enough.
+
+Docker logout deletes only a matching helper-managed item when the configured
+identity has write access. Connect synchronizes changes with 1Password. Verify
+a write is visible before switching modes for another write to the same key.
+
 ### With other command line applications
 
 The sub-package [client](https://godoc.org/github.com/docker/docker-credential-helpers/client) includes
